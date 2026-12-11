@@ -160,9 +160,23 @@ pub fn thinking_block_is_stale(message: &Message, current_model: Option<&str>) -
 }
 
 fn canonical_thinking_mode(provider_name: &str, model_name: &str) -> Option<ThinkingMode> {
-    maybe_get_canonical_model(provider_name, model_name)
-        .and_then(|model| model.thinking_mode)
+    provider_thinking_mode_override(provider_name, model_name)
+        .or_else(|| {
+            maybe_get_canonical_model(provider_name, model_name)
+                .and_then(|model| model.thinking_mode)
+        })
         .or_else(|| provider_thinking_mode(provider_name, model_name))
+}
+
+/// The Databricks `goose-claude-sonnet-5` endpoint serves a model that always
+/// thinks and rejects `thinking: disabled`, while the canonical entry for the
+/// bare name says `adaptive`. Without this, one-shot calls such as compaction
+/// send `disabled` and fail with a 400.
+fn provider_thinking_mode_override(provider_name: &str, model_name: &str) -> Option<ThinkingMode> {
+    if provider_name.starts_with("databricks") && model_name.starts_with("goose-claude-sonnet-5") {
+        return Some(ThinkingMode::AlwaysOnAdaptive);
+    }
+    None
 }
 
 /// Models that always reason when the canonical entry has no thinking mode.
@@ -2046,6 +2060,21 @@ mod tests {
         assert_eq!(payload["thinking"], json!({"type": "disabled"}));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_databricks_goose_sonnet_5_never_sends_disabled_thinking() {
+        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
+        let config = cfg_with_effort("goose-claude-sonnet-5", "off");
+
+        assert!(!requires_explicit_thinking_disable(
+            "databricks",
+            "goose-claude-sonnet-5"
+        ));
+        assert_eq!(
+            thinking_type_for_provider("databricks", &config),
+            ThinkingType::Adaptive
+        );
     }
 
     #[test]

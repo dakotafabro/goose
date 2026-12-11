@@ -1,4 +1,7 @@
-import type { RequestPermissionRequest, SessionNotification } from '@agentclientprotocol/sdk';
+import type {
+  RequestPermissionRequest,
+  SessionNotification,
+} from '@agentclientprotocol/sdk/unstable';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Message } from '../../types/message';
@@ -70,6 +73,7 @@ function elicitationRequest(sessionId: string): AcpElicitationRequest {
   return {
     id: 'acp_elicitation_1',
     sessionId,
+    requester: 'Calendar',
     request: {
       mode: 'form',
       sessionId,
@@ -542,6 +546,28 @@ describe('acpChatSessionStore', () => {
     expect(finishedSnapshot.messages[0].content).toEqual([{ type: 'text', text: 'Hello' }]);
   });
 
+  it('keeps only the late notification when one arrives after a failed session load', () => {
+    const currentSessionId = sessionId('session-1');
+
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-1', 'Hello')
+    );
+
+    const failedSnapshot = acpChatSessionActions.failSessionLoad(currentSessionId, 'boom');
+    expect(failedSnapshot.sessionLoadError).toBe('boom');
+    expect(failedSnapshot.messages).toEqual([]);
+
+    const lateSnapshot = acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+
+    expect(lateSnapshot.messages.map((item) => item.id)).toEqual(['message-2']);
+    expect(
+      acpChatSessionStore.getSnapshot(currentSessionId)?.messages.map((item) => item.id)
+    ).toEqual(['message-2']);
+  });
+
   it('applies permission requests as waiting action-required messages', () => {
     const currentSessionId = sessionId('session-1');
 
@@ -626,6 +652,7 @@ describe('acpChatSessionStore', () => {
         actionType: 'elicitation',
         id: 'acp_elicitation_1',
         message: 'Choose a project',
+        requester: 'Calendar',
       },
     });
   });
@@ -648,6 +675,7 @@ describe('acpChatSessionStore', () => {
         id: 'acp_elicitation_1',
         isSubmitted: true,
         isCancelled: false,
+        requester: 'Calendar',
       },
     });
   });
@@ -670,6 +698,7 @@ describe('acpChatSessionStore', () => {
         id: 'acp_elicitation_1',
         isSubmitted: false,
         isCancelled: true,
+        requester: 'Calendar',
       },
     });
   });

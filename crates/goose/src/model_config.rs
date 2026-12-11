@@ -1,11 +1,13 @@
 use crate::config::{Config, ConfigError};
 use crate::conversation::message::Message;
 use crate::providers::base::Provider;
+use crate::providers::get_from_registry;
+use crate::recipe::Settings;
 use anyhow::{anyhow, Result};
-use goose_providers::conversation::token_usage::ProviderUsage;
-use goose_providers::errors::ProviderError;
-use goose_providers::model::ModelConfig;
-use goose_providers::thinking::ThinkingEffort;
+use oi_kit_providers::conversation::token_usage::ProviderUsage;
+use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::model::ModelConfig;
+use oi_kit_providers::thinking::ThinkingEffort;
 use rmcp::model::Tool;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -16,6 +18,45 @@ pub fn model_config_from_user_config(
 ) -> Result<ModelConfig> {
     let model = base_model_config_from_user_config(provider_name, model_name.as_ref())?;
     materialize_model_config(provider_name, model)
+}
+
+pub async fn resolve_provider_and_model_config(
+    config: &Config,
+    requested_provider: Option<String>,
+    recipe_settings: Option<&Settings>,
+) -> Result<(String, ModelConfig)> {
+    let recipe_model = recipe_settings.and_then(|s| s.goose_model.clone());
+    let explicit_provider = recipe_settings
+        .and_then(|s| s.goose_provider.clone())
+        .or(requested_provider);
+
+    let (provider, model) = match explicit_provider {
+        Some(provider) => {
+            let model = match recipe_model {
+                Some(model) => model,
+                None => get_from_registry(&provider)
+                    .await?
+                    .metadata()
+                    .default_model
+                    .clone(),
+            };
+            (provider, model)
+        }
+        None => {
+            let provider = config.get_goose_provider()?;
+            let model = match recipe_model {
+                Some(model) => model,
+                None => config.get_goose_model()?,
+            };
+            (provider, model)
+        }
+    };
+
+    let mut model_config = model_config_from_user_config(&provider, &model)?;
+    if let Some(temperature) = recipe_settings.and_then(|s| s.temperature) {
+        model_config = model_config.with_temperature(Some(temperature));
+    }
+    Ok((provider, model_config))
 }
 
 pub fn model_config_from_user_config_with_session_settings(
@@ -40,9 +81,20 @@ pub fn materialize_model_config(provider_name: &str, model: ModelConfig) -> Resu
 }
 
 fn apply_canonical_limits(provider_name: &str, model: ModelConfig) -> ModelConfig {
-    if provider_name == goose_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME {
+    if provider_name == oi_kit_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME {
         model
     } else {
+        // The provider name may have no catalog row of its own, or a different
+        // service's row under the same model name, so the declared catalog
+        // identity sets the output limit first.
+        let catalog_provider_id =
+            crate::config::declarative_providers::load_provider(provider_name)
+                .ok()
+                .and_then(|provider| provider.config.catalog_provider_id);
+        let model = match catalog_provider_id.as_deref() {
+            Some(catalog_provider_id) => model.with_canonical_output_limit(catalog_provider_id),
+            None => model,
+        };
         model
             .with_canonical_limits(provider_name)
             .with_canonical_vision_support(provider_name)
@@ -76,8 +128,8 @@ fn materialize_model_config_inner(
         }
     }
 
-    if provider_name == goose_providers::openai::OPEN_AI_PROVIDER_NAME {
-        model = apply_openai_request_params(model);
+    if provider_name == oi_kit_providers::openai::OPEN_AI_PROVIDER_NAME {
+        model = apply_openai_request_params(config, model);
     }
 
     Ok(model)
@@ -109,15 +161,42 @@ pub async fn complete_one_shot(
     .await
 }
 
-fn apply_openai_request_params(mut model: ModelConfig) -> ModelConfig {
-    let config = Config::global();
+fn apply_openai_request_params(config: &Config, mut model: ModelConfig) -> ModelConfig {
     if let Some(store) = config.get_openai_store() {
         model = model.with_merged_request_params(HashMap::from([(
             "store".to_string(),
             serde_json::json!(store),
         )]));
     }
+    match daybreak_access_program(&model.model_name).filter(|_| config.get_openai_daybreak()) {
+        Some(cyber) => {
+            model = model.with_merged_request_params(HashMap::from([(
+                "access_programs".to_string(),
+                serde_json::json!({ "cyber": cyber }),
+            )]));
+        }
+        None => {
+            if let Some(params) = model.request_params.as_mut() {
+                params.remove("access_programs");
+                if params.is_empty() {
+                    model.request_params = None;
+                }
+            }
+        }
+    }
     model
+}
+
+/// The `access_programs.cyber` value each model accepts, from the model table in
+/// <https://developers.openai.com/api/docs/guides/daybreak>. Models not listed get no field.
+fn daybreak_access_program(model_name: &str) -> Option<&'static str> {
+    let (model, _) = oi_kit_providers::formats::openai::extract_reasoning_effort(model_name);
+    match model.to_lowercase().as_str() {
+        "gpt-6-sol" | "gpt-6-luna" | "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.1-terra"
+        | "gpt-6.2-sol" | "gpt-6.2-astra" => Some("daybreak_blue"),
+        "gpt-6-cyber" | "gpt-5.6-cyber" | "gpt-5.5-cyber-preview" => Some("daybreak_red"),
+        _ => None,
+    }
 }
 
 fn base_model_config_from_user_config(
@@ -137,7 +216,7 @@ fn base_model_config_from_user_config(
         supports_vision: None,
         request_headers: None,
     };
-    if provider_name != goose_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME {
+    if provider_name != oi_kit_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME {
         model.normalize_effort_suffix();
     }
     Ok(model)
@@ -343,6 +422,25 @@ mod azure_foundry_tests {
 }
 
 #[cfg(test)]
+mod openrouter_tests {
+    use super::*;
+
+    #[test_case::test_case("deepseek/deepseek-v4-flash:free"; "free")]
+    #[test_case::test_case("deepseek/deepseek-v4-flash:batch"; "batch")]
+    fn openrouter_variant_does_not_inherit_base_output_limit(model: &str) {
+        let config = apply_canonical_limits("openrouter", ModelConfig::new(model));
+        assert_eq!(config.max_tokens, None);
+    }
+
+    #[test]
+    fn openrouter_base_keeps_catalog_output_limit() {
+        let config =
+            apply_canonical_limits("openrouter", ModelConfig::new("deepseek/deepseek-v4-flash"));
+        assert!(config.max_tokens.is_some());
+    }
+}
+
+#[cfg(test)]
 mod canonical_vision_tests {
     use super::*;
 
@@ -358,5 +456,158 @@ mod canonical_vision_tests {
         let model = apply_canonical_limits("my-custom-provider", ModelConfig::new("some-model"));
 
         assert_eq!(model.supports_vision, None);
+    }
+}
+
+#[cfg(test)]
+mod daybreak_tests {
+    use super::*;
+    use oi_kit_providers::formats::openai_responses::create_responses_request;
+
+    const OPENAI: &str = oi_kit_providers::openai::OPEN_AI_PROVIDER_NAME;
+
+    fn access_programs(model: &ModelConfig) -> Option<Value> {
+        model
+            .request_params
+            .as_ref()?
+            .get("access_programs")
+            .cloned()
+    }
+
+    /// A config backed only by a temp `config.yaml`, so the machine's own goose
+    /// config can't leak into the result.
+    fn isolated_config(yaml: &str) -> (tempfile::TempDir, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        let config = Config::new(&path, "goose-daybreak-test").unwrap();
+        (dir, config)
+    }
+
+    fn apply(yaml: &str, model: ModelConfig) -> ModelConfig {
+        let _guard = env_lock::lock_env([("OPENAI_DAYBREAK", None::<&str>)]);
+        let (_dir, config) = isolated_config(yaml);
+        apply_openai_request_params(&config, model)
+    }
+
+    #[test]
+    fn on_picks_the_value_from_the_model() {
+        for (model_name, cyber) in [
+            ("gpt-6.1-sol", "daybreak_blue"),
+            ("gpt-6-luna", "daybreak_blue"),
+            ("gpt-6.1-sol-high", "daybreak_blue"),
+            ("gpt-6-cyber", "daybreak_red"),
+            ("gpt-5.6-cyber", "daybreak_red"),
+            ("gpt-6-cyber-xhigh", "daybreak_red"),
+            ("GPT-6-Cyber", "daybreak_red"),
+        ] {
+            let model = apply("OPENAI_DAYBREAK: true\n", ModelConfig::new(model_name));
+            assert_eq!(
+                access_programs(&model),
+                Some(serde_json::json!({ "cyber": cyber })),
+                "{model_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn off_or_unset_sends_nothing() {
+        for yaml in ["OPENAI_DAYBREAK: false\n", "{}\n"] {
+            let model = apply(yaml, ModelConfig::new("gpt-6.1-sol"));
+            assert_eq!(access_programs(&model), None, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn on_with_a_model_outside_the_table_sends_nothing() {
+        for model_name in ["gpt-4o", "gpt-5"] {
+            let model = apply("OPENAI_DAYBREAK: true\n", ModelConfig::new(model_name));
+            assert_eq!(access_programs(&model), None, "{model_name}");
+        }
+    }
+
+    #[test]
+    fn turning_it_off_removes_the_field_from_a_saved_config() {
+        let saved = apply("OPENAI_DAYBREAK: true\n", ModelConfig::new("gpt-6.1-sol"));
+        assert!(access_programs(&saved).is_some());
+
+        let resumed = apply("OPENAI_DAYBREAK: false\n", saved);
+        assert_eq!(access_programs(&resumed), None);
+    }
+
+    // The tests below go through the global config. Setting the env var keeps
+    // them independent of the machine's config.yaml, since env is read first.
+
+    #[test]
+    fn env_setting_reaches_the_request_body() {
+        let _guard = env_lock::lock_env([("OPENAI_DAYBREAK", Some("true"))]);
+        let model = materialize_model_config(OPENAI, ModelConfig::new("gpt-6.1-sol")).unwrap();
+        let body = create_responses_request(&model, "system", &[], &[]).unwrap();
+        assert_eq!(
+            body["access_programs"],
+            serde_json::json!({ "cyber": "daybreak_blue" })
+        );
+    }
+
+    #[test]
+    fn other_providers_ignore_it() {
+        let _guard = env_lock::lock_env([("OPENAI_DAYBREAK", Some("true"))]);
+        let model =
+            materialize_model_config("openrouter", ModelConfig::new("gpt-6.1-sol")).unwrap();
+        assert_eq!(access_programs(&model), None);
+    }
+
+    #[test]
+    fn subagents_get_the_value_for_their_own_model() {
+        let _guard = env_lock::lock_env([("OPENAI_DAYBREAK", Some("true"))]);
+        let parent = materialize_model_config(OPENAI, ModelConfig::new("gpt-6.1-sol")).unwrap();
+        assert_eq!(
+            access_programs(&parent),
+            Some(serde_json::json!({ "cyber": "daybreak_blue" }))
+        );
+
+        for (model_name, expected) in [
+            (
+                "gpt-6-cyber",
+                Some(serde_json::json!({ "cyber": "daybreak_red" })),
+            ),
+            ("gpt-4o", None),
+        ] {
+            let child = model_config_from_user_config_with_session_settings(
+                OPENAI,
+                model_name,
+                Some(&parent),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(access_programs(&child), expected, "{model_name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod catalog_output_limit_tests {
+    use super::*;
+
+    // Bundled perplexity declares catalog_provider_id perplexity-agent, whose
+    // rows differ from the ones the provider name falls back to.
+    #[test_case::test_case("perplexity/deepseek-v4-pro-0813", Some(384000); "native row disagrees")]
+    #[test_case::test_case("perplexity/nemotron-3.5-super-120b-a12b", Some(131072); "only catalog row")]
+    fn declared_catalog_identity_sets_output_limit_without_reasoning(
+        model: &str,
+        max_tokens: Option<i32>,
+    ) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+        let reasoning_without_catalog = ModelConfig::new(model)
+            .with_canonical_limits("perplexity")
+            .reasoning;
+
+        let config = apply_canonical_limits("perplexity", ModelConfig::new(model));
+
+        assert_eq!(config.max_tokens, max_tokens);
+        assert_eq!(config.reasoning, reasoning_without_catalog);
     }
 }

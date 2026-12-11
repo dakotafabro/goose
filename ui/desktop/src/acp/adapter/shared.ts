@@ -1,6 +1,11 @@
-import type { ToolCall, ToolCallUpdate } from '@agentclientprotocol/sdk';
+import type { ToolCall, ToolCallUpdate } from '@agentclientprotocol/sdk/unstable';
 import type { TokenState } from '../../types/chat';
-import type { Message, NotificationEvent } from '../../types/message';
+import type {
+  InferenceMetadata,
+  Message,
+  NotificationEvent,
+  OutputTokenLimitKind,
+} from '../../types/message';
 
 export type AcpChatStateChange =
   | { type: 'messages'; messages: Message[] }
@@ -28,7 +33,10 @@ export interface GooseMessageMeta {
   created?: number;
   outputTokenLimitReached?: boolean;
   fallbackContent?: boolean;
+  outputTokenLimitKind?: OutputTokenLimitKind;
+  operationLogs?: string[];
   steer?: boolean;
+  inference?: InferenceMetadata;
 }
 
 export interface ToolIdentity {
@@ -57,6 +65,8 @@ export function cloneMessage(message: Message): Message {
   };
 }
 
+const OUTPUT_TOKEN_LIMIT_KINDS: readonly OutputTokenLimitKind[] = ['partial', 'empty', 'reasoning'];
+
 export function getGooseMessageMeta(update: { _meta?: unknown }): GooseMessageMeta {
   if (!isRecord(update._meta)) {
     return {};
@@ -68,14 +78,44 @@ export function getGooseMessageMeta(update: { _meta?: unknown }): GooseMessageMe
   }
 
   const outputTokenLimitReached = goose.outputTokenLimitReached === true;
+  const operationLogs = Array.isArray(goose.operationLogs)
+    ? goose.operationLogs.filter((line): line is string => typeof line === 'string')
+    : undefined;
 
   return {
     created: typeof goose.created === 'number' ? goose.created : undefined,
     messageId: typeof goose.messageId === 'string' ? goose.messageId : undefined,
     outputTokenLimitReached: outputTokenLimitReached ? true : undefined,
     fallbackContent: goose.fallbackContent === true ? true : undefined,
+    outputTokenLimitKind: OUTPUT_TOKEN_LIMIT_KINDS.find((kind) => kind === goose.outputTokenLimitKind),
+    operationLogs,
     steer: goose.steer === true ? true : undefined,
+    inference: getInferenceMeta(goose.inference),
   };
+}
+
+function getInferenceMeta(inference: unknown): InferenceMetadata | undefined {
+  if (
+    !isRecord(inference) ||
+    typeof inference.provider !== 'string' ||
+    typeof inference.requestedModel !== 'string'
+  ) {
+    return undefined;
+  }
+
+  return {
+    provider: inference.provider,
+    requestedModel: inference.requestedModel,
+    ...(typeof inference.resolvedModel === 'string'
+      ? { resolvedModel: inference.resolvedModel }
+      : {}),
+  };
+}
+
+export function applyInferenceMeta(message: Message, gooseMeta: GooseMessageMeta): void {
+  if (message.role === 'assistant' && gooseMeta.inference) {
+    message.metadata.inference = gooseMeta.inference;
+  }
 }
 
 export function getGooseActiveRunId(update: { _meta?: unknown }): string | null | undefined {

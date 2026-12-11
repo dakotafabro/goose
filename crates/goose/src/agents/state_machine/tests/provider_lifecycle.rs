@@ -4,6 +4,9 @@ use super::calculator_extension::{named_values, value, ADD, ADD_VALUES};
 use super::dummy_api::ProviderFeatures;
 use super::pipeline::MessageKind::{Agent, Error, Thinking, ToolCall, ToolResponse};
 use super::pipeline::{test_pipeline, test_pipeline_with};
+use crate::agents::state_machine::ops_thinking_recovery::{
+    THINKING_ONLY_CONTINUATION_MESSAGE, THINKING_ONLY_TURN_MESSAGE,
+};
 use crate::agents::AgentEvent;
 use crate::conversation::fix_conversation;
 use crate::conversation::message::{Message, MessageContent, MessageErrorKind};
@@ -327,6 +330,51 @@ async fn provider_lifecycle() -> Result<()> {
         matches!(event, AgentEvent::Message(message) if message.metadata.output_token_limit_reached)
     }));
 
+    api.on("hit the reasoning output limit")
+        .reasoning_output_limit("I will reason until the budget runs out.");
+    let calls_before = api.call_count();
+    let result = pipeline.run(["hit the reasoning output limit"]).await?;
+    assert_eq!(
+        api.call_count() - calls_before,
+        1,
+        "a reasoning-only length stop must not be retried"
+    );
+    assert!(result.conversation().messages().iter().all(|message| {
+        let text = message.as_concat_text();
+        !text.contains(THINKING_ONLY_CONTINUATION_MESSAGE)
+            && !text.contains(THINKING_ONLY_TURN_MESSAGE)
+    }));
+    assert!(result.conversation().last().is_some_and(|message| {
+        message.role == Role::Assistant && message.metadata.output_token_limit_reached
+    }));
+    assert!(result.events.iter().any(|event| {
+        matches!(
+            event,
+            AgentEvent::Message(message) if message.has_thinking_content()
+        )
+    }));
+    assert!(result.events.iter().any(|event| {
+        matches!(
+            event,
+            AgentEvent::Message(message) if message.metadata.output_token_limit_reached
+        )
+    }));
+    assert!(result.events.iter().all(|event| {
+        !matches!(
+            event,
+            AgentEvent::Message(message)
+                if message.as_concat_text().contains("model returned an empty response")
+        )
+    }));
+    let thinking_limited = result
+        .conversation()
+        .messages()
+        .iter()
+        .find(|message| message.reasoning_consumed_output_budget())
+        .expect("thinking-only output-limit response should be persisted");
+    assert!(thinking_limited.has_thinking_content());
+    assert!(!thinking_limited.has_visible_output());
+
     api.on("return an empty server error").empty_server_error();
     let result = pipeline.run(["return an empty server error"]).await?;
     result.assert_message(-1, Error, "500");
@@ -355,13 +403,141 @@ async fn provider_lifecycle() -> Result<()> {
 }
 
 #[tokio::test]
+async fn thinking_only_response_is_prompted_to_continue() -> Result<()> {
+    let (pipeline, api) = test_pipeline_with(ProviderFeatures {
+        preserves_thinking: true,
+        ..ProviderFeatures::default()
+    })
+    .await?;
+
+    api.on("think without answering")
+        .reasoning("deep thoughts with no answer");
+    api.on("did not produce an answer")
+        .reply("recovered after thinking");
+
+    let result = pipeline.run(["think without answering"]).await?;
+    result.assert_message(-1, Agent, "recovered after thinking");
+
+    let thinking = result
+        .conversation()
+        .messages()
+        .iter()
+        .find(|message| {
+            message.content.iter().any(|content| {
+                matches!(content, MessageContent::Thinking(thinking) if thinking.thinking == "deep thoughts with no answer")
+            })
+        })
+        .expect("the thinking-only response should be kept");
+    assert!(thinking.is_agent_visible());
+    let continuation = result
+        .conversation()
+        .messages()
+        .iter()
+        .find(|message| {
+            message
+                .as_concat_text()
+                .contains("did not produce an answer")
+        })
+        .expect("a continuation prompt should be persisted");
+    assert_eq!(continuation.role, rmcp::model::Role::User);
+    assert!(continuation.is_agent_visible());
+    assert!(!continuation.is_user_visible());
+
+    let recovery_call = api.calls().last().cloned().expect("continuation request");
+    assert!(recovery_call.input_contains("did not produce an answer"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn thinking_only_response_with_whitespace_is_prompted_to_continue() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("think with blank text")
+        .reasoning("still thinking")
+        .reply(" \n\t ");
+    api.on("did not produce an answer")
+        .reply("recovered after thinking");
+
+    let result = pipeline.run(["think with blank text"]).await?;
+    assert_eq!(api.call_count(), 2);
+    result.assert_message(-1, Agent, "recovered after thinking");
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistent_thinking_only_responses_surface_a_message() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+
+    api.on("keep thinking forever").reasoning("just thinking");
+
+    let result = pipeline.run(["keep thinking forever"]).await?;
+    assert_eq!(
+        api.call_count(),
+        4,
+        "thinking-only continuation retries should be bounded"
+    );
+    result.assert_message(
+        -1,
+        Agent,
+        "The model finished thinking but did not produce an answer",
+    );
+    let fallback = result.conversation().last().expect("fallback message");
+    assert!(fallback.is_user_visible());
+    assert!(!fallback.is_agent_visible());
+
+    api.on("after thinking forever").reply("answering again");
+    let result = pipeline.run(["after thinking forever"]).await?;
+    result.assert_message(-1, Agent, "answering again");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_empty_and_thinking_only_responses_share_retry_budget() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+
+    for _ in 0..2 {
+        api.on("alternate empty and thinking").reply("").times(1);
+        api.on("alternate empty and thinking")
+            .reasoning("just thinking")
+            .times(1);
+    }
+
+    let result = pipeline.run(["alternate empty and thinking"]).await?;
+    assert_eq!(api.call_count(), 4);
+    result.assert_message(-1, Agent, "The model returned an empty response");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn thinking_only_recovery_is_bounded_for_agent_only_kickoffs() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("hidden kickoff").reply("unexpected extra inference");
+
+    for turn in 1..=2 {
+        api.on("hidden kickoff").reasoning("just thinking").times(4);
+        let result = pipeline
+            .run_message(Message::user().with_text("hidden kickoff").agent_only())
+            .await?;
+        assert_eq!(api.call_count(), 4 * turn);
+        result.assert_message(
+            -1,
+            Agent,
+            "The model finished thinking but did not produce an answer",
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn usage_and_provider_errors_survive_persistence() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     api.on("hello").reply("hi there");
 
     let result = pipeline.run(["hello"]).await?;
     let input_tokens = api.calls()[0].input_tokens();
-    let output_tokens = "hi there".chars().count() as i32;
+    let output_tokens = "hi there".chars().count() as i64;
     let total_tokens = input_tokens + output_tokens;
 
     assert_eq!(result.session.usage.total_tokens, Some(total_tokens));
@@ -394,7 +570,7 @@ async fn usage_and_provider_errors_survive_persistence() -> Result<()> {
         .server_error("boom");
     let result = pipeline.run(["stream then fail"]).await?;
     let stream_total =
-        api.calls().last().unwrap().input_tokens() + "partial response".chars().count() as i32;
+        api.calls().last().unwrap().input_tokens() + "partial response".chars().count() as i64;
     assert_eq!(result.session.usage.total_tokens, Some(stream_total));
     assert!(result.events.iter().any(
         |event| matches!(event, AgentEvent::Usage(usage) if usage.usage.total_tokens == Some(stream_total))

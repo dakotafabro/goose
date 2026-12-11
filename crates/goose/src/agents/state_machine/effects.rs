@@ -4,21 +4,19 @@ use crate::providers::base::ProviderUsage;
 use crate::recipe::Recipe;
 use crate::session::ExtensionState;
 use anyhow::Result;
-use goose_agent::operation::{ConversationEffect, MachineEffect};
+use oi_kit_agent::operation::{ConversationEffect, MachineEffect};
 
 pub enum GooseEffect {
     Conversation(ConversationEffect),
-    CompactConversation {
-        conversation: Conversation,
-        usage: Option<ProviderUsage>,
-    },
+    /// Replaces the conversation in place, keeping messages written concurrently.
+    CompactConversation(Conversation),
     SetRecipe(Box<Option<Recipe>>),
     SetExtensionState {
         extension_name: &'static str,
         version: &'static str,
         value: serde_json::Value,
     },
-    RecordUsage(ProviderUsage),
+    RecordUsage(Box<ProviderUsage>),
 }
 
 impl GooseEffect {
@@ -35,7 +33,7 @@ impl MachineEffect for GooseEffect {
     fn ensure_message_ids(&mut self) {
         match self {
             GooseEffect::Conversation(effect) => effect.ensure_message_ids(),
-            GooseEffect::CompactConversation { conversation, .. } => {
+            GooseEffect::CompactConversation(conversation) => {
                 for message in conversation.messages_mut() {
                     if message.id.is_none() {
                         message.id = Some(format!("msg_{}", uuid::Uuid::new_v4()));
@@ -43,6 +41,13 @@ impl MachineEffect for GooseEffect {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn tool_results_mut(&mut self) -> Option<&mut Message> {
+        match self {
+            GooseEffect::Conversation(effect) => effect.tool_results_mut(),
+            _ => None,
         }
     }
 }

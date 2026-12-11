@@ -6,7 +6,7 @@ use agent_client_protocol::{
     Client, ConnectionTo, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, UntypedMessage,
 };
 use fs_err as fs;
-use goose_sdk_types::custom_requests::{
+use goose_acp_types::custom_requests::{
     DecodeRecipeRequest, DecodeRecipeResponse, DeleteRecipeRequest, EmptyResponse,
     EncodeRecipeRequest, EncodeRecipeResponse, ListRecipesRequest, ListRecipesResponse,
     ParseRecipeRequest, ParseRecipeResponse, RecipeDto, RecipeParameterDto, RecipeParamsAction,
@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 
 mod conversions;
 
-use super::{meta_string, GooseAcpAgent, ResultExt};
+use super::{meta_string, AcpConnection, ResultExt};
 use crate::recipe::build_recipe::{build_recipe_from_template, RecipeError};
 use crate::recipe::local_recipes::{self, get_recipe_library_dir};
 use crate::recipe::manifest::{
@@ -27,7 +27,6 @@ use crate::recipe::manifest::{
 use crate::recipe::validate_recipe::validate_recipe_template_from_content;
 use crate::recipe::{strip_error_location, Recipe, RecipeParameter};
 use crate::recipe_deeplink;
-use crate::session::{Session, SessionType};
 use crate::slash_commands::recipe_slash_command;
 
 use self::conversions::recipe_manifest_to_list_entry_dto;
@@ -43,7 +42,7 @@ pub(super) fn deserialize_save_recipe_request(
     result.map_err(save_recipe_validation_error)
 }
 
-impl GooseAcpAgent {
+impl AcpConnection {
     pub(super) async fn resolve_recipe_from_meta(
         &self,
         meta: Option<&Meta>,
@@ -151,7 +150,7 @@ impl GooseAcpAgent {
             .collect();
         *self.recipe_path_cache.lock().await = recipe_file_hash_map;
 
-        let scheduled_jobs = match self.agent_manager.scheduler() {
+        let scheduled_jobs = match self.services.scheduler.clone() {
             Some(scheduler) => scheduler.list_scheduled_jobs().await,
             None => Vec::new(),
         };
@@ -309,44 +308,6 @@ impl GooseAcpAgent {
                 Err(agent_client_protocol::Error::internal_error().data(format!("recipe: {e}")))
             }
         }
-    }
-
-    /// ACP sessions created before the rendered recipe was stored hold the
-    /// template, which load and fork render once in place.
-    pub(super) async fn render_stored_recipe_template(
-        &self,
-        session: &mut Session,
-    ) -> Result<(), agent_client_protocol::Error> {
-        let Some(recipe) = &session.recipe else {
-            return Ok(());
-        };
-        let yaml = recipe.to_yaml().internal_err()?;
-        if session.session_type == SessionType::Scheduled
-            || !(yaml.contains("{{") || yaml.contains("{%"))
-        {
-            return Ok(());
-        }
-        let Some(rendered) = self.render_recipe(
-            recipe,
-            &get_recipe_library_dir(true),
-            session.user_recipe_values.clone().unwrap_or_default(),
-        )?
-        else {
-            return Ok(());
-        };
-        self.session_manager
-            .update(&session.id)
-            .recipe(Some(rendered))
-            .apply()
-            .await
-            .internal_err()?;
-        session.recipe = self
-            .session_manager
-            .get_session(&session.id, false)
-            .await
-            .internal_err()?
-            .recipe;
-        Ok(())
     }
 
     pub(super) async fn render_recipe_for_session(

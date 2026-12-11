@@ -13,8 +13,8 @@ use goose::conversation::Conversation;
 use goose::providers::base::ProviderUsage;
 use goose::session::session_manager::token_state_from_session_and_totals;
 use goose::session::{Session, SessionManager, SessionType};
-use goose_providers::conversation::token_usage::Usage;
-use goose_providers::model::ModelConfig;
+use oi_kit_providers::conversation::token_usage::Usage;
+use oi_kit_providers::model::ModelConfig;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -71,10 +71,10 @@ impl Inference<Session, GooseEffect> for TestInference {
         let message = emit.message(Message::assistant().with_text(format!("{prompt} answered")));
         yielded_with([
             GooseEffect::from(message),
-            GooseEffect::RecordUsage(ProviderUsage::new(
+            GooseEffect::RecordUsage(Box::new(ProviderUsage::new(
                 "test-model".to_string(),
                 Usage::new(Some(5), Some(7), Some(12)),
-            )),
+            ))),
         ])
     }
 }

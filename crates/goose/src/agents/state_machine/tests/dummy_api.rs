@@ -10,8 +10,8 @@ pub(super) struct ProviderFeatures {
     pub(super) reports_usage: bool,
     pub(super) preserves_thinking: bool,
     pub(super) resolved_model: Option<&'static str>,
-    pub(super) cache_read_tokens: Option<i32>,
-    pub(super) cache_write_tokens: Option<i32>,
+    pub(super) cache_read_tokens: Option<i64>,
+    pub(super) cache_write_tokens: Option<i64>,
     pub(super) manages_own_context: bool,
 }
 
@@ -45,8 +45,10 @@ enum ApiResponse {
     },
     NoChoices,
     OutputLimit,
+    ReasoningOutputLimit(String),
     ContextLimitError(String),
     ServerError(String),
+    HttpError(u16),
     EmptyServerError,
     ReplyThenServerError {
         reply: String,
@@ -140,7 +142,7 @@ pub(super) struct ApiCall {
 }
 
 impl ApiCall {
-    pub(super) fn input_tokens(&self) -> i32 {
+    pub(super) fn input_tokens(&self) -> i64 {
         serialized_chars(&self.body)
     }
 
@@ -315,6 +317,20 @@ impl<'a> ApiRuleBuilder<'a> {
         gate
     }
 
+    pub(super) fn hold_call(self, name: impl Into<String>, arguments: Value) -> ResponseGate {
+        let gate = ResponseGate::new();
+        self.api.add_gated_rule(
+            self.matcher,
+            ApiResponse::ToolCall {
+                name: name.into(),
+                arguments: arguments.to_string(),
+                require_advertised: true,
+            },
+            gate.clone(),
+        );
+        gate
+    }
+
     pub(super) fn reasoning(self, text: impl Into<String>) -> ConfiguredResponse<'a> {
         self.configured(ApiResponse::Mixed {
             reasoning: text.into(),
@@ -379,12 +395,23 @@ impl<'a> ApiRuleBuilder<'a> {
         self.configured(ApiResponse::ServerError(message.into()))
     }
 
+    pub(super) fn http_error(self, status: u16) -> ConfiguredResponse<'a> {
+        self.configured(ApiResponse::HttpError(status))
+    }
+
     pub(super) fn no_choices(self) -> ConfiguredResponse<'a> {
         self.configured(ApiResponse::NoChoices)
     }
 
     pub(super) fn output_limit(self) -> ConfiguredResponse<'a> {
         self.configured(ApiResponse::OutputLimit)
+    }
+
+    pub(super) fn reasoning_output_limit(
+        self,
+        reasoning: impl Into<String>,
+    ) -> ConfiguredResponse<'a> {
+        self.configured(ApiResponse::ReasoningOutputLimit(reasoning.into()))
     }
 
     pub(super) fn empty_server_error(self) -> ConfiguredResponse<'a> {
@@ -480,7 +507,7 @@ impl DummyApiState {
 
         let input_tokens = serialized_chars(&body);
         let model = body["model"].as_str().expect("OpenAI request model");
-        let context_limit = goose_providers::model::ModelConfig::new(model)
+        let context_limit = oi_kit_providers::model::ModelConfig::new(model)
             .with_canonical_limits("openai")
             .context_limit();
         if input_tokens as usize > context_limit {
@@ -517,7 +544,7 @@ impl DummyApiState {
             "chatcmpl-test-{}",
             self.next_response_id.fetch_add(1, Ordering::Relaxed)
         );
-        let meta = |output_tokens: i32| ResponseMeta {
+        let meta = |output_tokens: i64| ResponseMeta {
             id: &id,
             model,
             input_tokens,
@@ -528,14 +555,14 @@ impl DummyApiState {
         };
         match response {
             ApiResponse::Reply(text) => sse_response(reply_events(
-                &meta(text.chars().count() as i32),
+                &meta(text.chars().count() as i64),
                 &text,
                 None,
             )),
             ApiResponse::ReplyWithDistinctIds(chunks) => {
                 let output_tokens: usize = chunks.iter().map(|chunk| chunk.chars().count()).sum();
                 sse_response(reply_events_with_distinct_ids(
-                    &meta(output_tokens as i32),
+                    &meta(output_tokens as i64),
                     &chunks,
                 ))
             }
@@ -547,7 +574,7 @@ impl DummyApiState {
                 if require_advertised {
                     assert_tool_advertised(&body, &name);
                 }
-                let output_tokens = name.chars().count() as i32 + arguments.chars().count() as i32;
+                let output_tokens = name.chars().count() as i64 + arguments.chars().count() as i64;
                 sse_response(tool_call_events(&meta(output_tokens), &name, &arguments))
             }
             ApiResponse::ToolCalls(calls) => {
@@ -557,7 +584,7 @@ impl DummyApiState {
                 let output_tokens = calls
                     .iter()
                     .map(|call| call.name.chars().count() + call.arguments.chars().count())
-                    .sum::<usize>() as i32;
+                    .sum::<usize>() as i64;
                 sse_response(tool_calls_events(&meta(output_tokens), &calls))
             }
             ApiResponse::Mixed {
@@ -577,7 +604,7 @@ impl DummyApiState {
                         .map(|call| call.name.chars().count() + call.arguments.chars().count())
                         .sum::<usize>();
                 sse_response(mixed_events(
-                    &meta(output_tokens as i32),
+                    &meta(output_tokens as i64),
                     &reasoning,
                     text.as_deref(),
                     &calls,
@@ -585,15 +612,21 @@ impl DummyApiState {
             }
             ApiResponse::NoChoices => sse_response(no_choices_events(&id, model)),
             ApiResponse::OutputLimit => sse_response(output_limit_events(&meta(0))),
+            ApiResponse::ReasoningOutputLimit(reasoning) => sse_response(
+                reasoning_output_limit_events(&meta(reasoning.chars().count() as i64), &reasoning),
+            ),
             ApiResponse::ContextLimitError(message) => ResponseTemplate::new(400).set_body_json(
                 context_limit_error(format!("context_length_exceeded: {message}")),
             ),
             ApiResponse::ServerError(message) => {
                 sse_response(format!("data: {}\n\n", api_error(message)))
             }
+            ApiResponse::HttpError(status) => {
+                ResponseTemplate::new(status).set_body_json(api_error("rejected"))
+            }
             ApiResponse::EmptyServerError => ResponseTemplate::new(500),
             ApiResponse::ReplyThenServerError { reply, error } => sse_response(reply_events(
-                &meta(reply.chars().count() as i32),
+                &meta(reply.chars().count() as i64),
                 &reply,
                 Some(&error),
             )),
@@ -614,11 +647,11 @@ fn assert_tool_advertised(body: &Value, name: &str) {
     );
 }
 
-fn serialized_chars(value: &Value) -> i32 {
-    value.to_string().chars().count() as i32
+fn serialized_chars(value: &Value) -> i64 {
+    value.to_string().chars().count() as i64
 }
 
-fn context_limit_response(input_tokens: i32, context_limit: usize) -> ResponseTemplate {
+fn context_limit_response(input_tokens: i64, context_limit: usize) -> ResponseTemplate {
     ResponseTemplate::new(400).set_body_json(context_limit_error(format!(
         "This model's maximum context length is {context_limit} tokens, but the request contains {input_tokens} tokens"
     )))
@@ -680,11 +713,11 @@ fn collect_strings<'a>(value: &'a Value, strings: &mut Vec<&'a str>) {
 struct ResponseMeta<'a> {
     id: &'a str,
     model: &'a str,
-    input_tokens: i32,
-    output_tokens: i32,
+    input_tokens: i64,
+    output_tokens: i64,
     include_usage: bool,
-    cache_read_tokens: Option<i32>,
-    cache_write_tokens: Option<i32>,
+    cache_read_tokens: Option<i64>,
+    cache_write_tokens: Option<i64>,
 }
 
 fn reply_events(meta: &ResponseMeta, text: &str, error: Option<&str>) -> String {
@@ -783,6 +816,43 @@ fn no_choices_events(id: &str, model: &str) -> String {
 
 fn output_limit_events(meta: &ResponseMeta) -> String {
     let mut events = String::new();
+    push_event(
+        &mut events,
+        json!({
+            "id": meta.id,
+            "object": "chat.completion.chunk",
+            "model": meta.model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "length"
+            }]
+        }),
+    );
+    if meta.include_usage {
+        push_event(&mut events, usage_event(meta));
+    }
+    events.push_str("data: [DONE]\n\n");
+    events
+}
+
+fn reasoning_output_limit_events(meta: &ResponseMeta, reasoning: &str) -> String {
+    let mut events = String::new();
+    for chunk in split_reply(reasoning) {
+        push_event(
+            &mut events,
+            json!({
+                "id": meta.id,
+                "object": "chat.completion.chunk",
+                "model": meta.model,
+                "choices": [{
+                    "index": 0,
+                    "delta": { "reasoning_content": chunk },
+                    "finish_reason": null
+                }]
+            }),
+        );
+    }
     push_event(
         &mut events,
         json!({

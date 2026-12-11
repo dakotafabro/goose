@@ -1,5 +1,6 @@
 use anyhow::Result;
-use goose_providers::errors::ProviderError;
+use chrono::{DateTime, Utc};
+use oi_kit_providers::errors::ProviderError;
 use regex::Regex;
 use std::sync::Arc;
 
@@ -19,8 +20,8 @@ use crate::providers::toolshim::{
     augment_message_with_selected_tool_interpreter, convert_tool_messages_to_text,
     modify_system_prompt_for_tool_json, sanitize_residual_markers,
 };
-use goose_providers::conversation::token_usage::{ProviderStats, ProviderUsage};
-use goose_providers::model::ModelConfig;
+use oi_kit_providers::conversation::token_usage::{ProviderStats, ProviderUsage};
+use oi_kit_providers::model::ModelConfig;
 use rmcp::model::Tool;
 use tracing::warn;
 
@@ -143,22 +144,43 @@ pub(crate) async fn toolshim_postprocess(
     }
 }
 
-/// Fill `usage.stats` timing fields measured by the stream wrapper, keeping any
-/// values the provider already reported (e.g. MLX's own `elapsed_ms`).
-fn fill_stream_timing(
-    usage: &mut ProviderUsage,
-    request_started: std::time::Instant,
-    first_content_at: Option<std::time::Instant>,
-) {
-    let stats = usage.stats.get_or_insert_with(ProviderStats::default);
-    if stats.time_to_first_token_ms.is_none() {
-        if let Some(first) = first_content_at {
-            stats.time_to_first_token_ms = Some((first - request_started).as_millis() as u64);
+struct ProviderCallTimer {
+    request_started: DateTime<Utc>,
+    first_message_seen_at: Option<DateTime<Utc>>,
+}
+
+impl ProviderCallTimer {
+    fn start() -> Self {
+        Self {
+            request_started: Utc::now(),
+            first_message_seen_at: None,
         }
     }
-    if stats.elapsed_ms.is_none() {
-        stats.elapsed_ms = Some(request_started.elapsed().as_millis() as u64);
+
+    fn observe(&mut self, message: &Message) {
+        if message_has_timing_content(message) {
+            self.first_message_seen_at.get_or_insert_with(Utc::now);
+        }
     }
+
+    /// Fill `usage.stats` timing fields measured by the stream wrapper, keeping any
+    /// values the provider already reported (e.g. MLX's own `elapsed_ms`).
+    fn fill_stats(&self, usage: &mut ProviderUsage) {
+        let stats = usage.stats.get_or_insert_with(ProviderStats::default);
+        if stats.time_to_first_token_ms.is_none() {
+            stats.time_to_first_token_ms = stats
+                .first_token_at
+                .or(self.first_message_seen_at)
+                .map(|first| millis_between(self.request_started, first));
+        }
+        if stats.elapsed_ms.is_none() {
+            stats.elapsed_ms = Some(millis_between(self.request_started, Utc::now()));
+        }
+    }
+}
+
+fn millis_between(start: DateTime<Utc>, end: DateTime<Utc>) -> u64 {
+    (end - start).num_milliseconds().max(0) as u64
 }
 
 fn message_has_timing_content(message: &Message) -> bool {
@@ -188,9 +210,14 @@ pub(crate) fn prepare_inference_tools(
     #[cfg(feature = "code-mode")]
     if code_execution_active {
         tools.retain(|tool| {
-            crate::agents::extension_manager::get_tool_owner(tool).is_some_and(|owner| {
-                crate::agents::extension_manager::is_first_class_extension(&owner)
-            }) || crate::agents::extension_manager::get_tool_resource_uri(tool).is_some()
+            let owner = crate::agents::extension_manager::get_tool_owner(tool);
+            (owner.is_none()
+                && (tool.name == oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME
+                    || tool.name == oi_kit_agent::skills::LOAD_SKILL_TOOL_NAME))
+                || owner.is_some_and(|owner| {
+                    crate::agents::platform_extensions::is_unprefixed_extension(&owner)
+                })
+                || crate::agents::extension_manager::get_tool_resource_uri(tool).is_some()
         });
     }
 
@@ -287,7 +314,7 @@ pub(crate) async fn stream_response_from_provider(
     // so they can be handled by the existing error handling logic in the agent
     let model_config =
         model_config.with_default_thinking_effort(Config::global().get_goose_thinking_effort());
-    let request_started = std::time::Instant::now();
+    let mut timer = ProviderCallTimer::start();
     debug!("WAITING_LLM_STREAM_START");
     let stream_result = crate::session_context::with_session_id(
         Some(session_id.clone()),
@@ -329,7 +356,7 @@ pub(crate) async fn stream_response_from_provider(
                         break;
                     }
                     Some(Err(error))
-                        if goose_providers::retry::should_retry(&error, &retry_config)
+                        if oi_kit_providers::retry::should_retry(&error, &retry_config)
                             && attempts < retry_config.max_retries =>
                     {
                         attempts += 1;
@@ -381,15 +408,12 @@ pub(crate) async fn stream_response_from_provider(
             // and stripped before any output reaches the UI.
             let mut accumulated_message: Option<Message> = None;
             let mut final_usage: Option<ProviderUsage> = None;
-            let mut first_content_at: Option<std::time::Instant> = None;
 
             while let Some(result) = stream.next().await {
                 let (msg_opt, usage_opt) = result?;
 
                 if let Some(msg) = msg_opt {
-                    if first_content_at.is_none() && message_has_timing_content(&msg) {
-                        first_content_at = Some(std::time::Instant::now());
-                    }
+                    timer.observe(&msg);
                     accumulated_message = Some(match accumulated_message {
                         Some(mut prev) => {
                             for new_content in msg.content {
@@ -422,7 +446,7 @@ pub(crate) async fn stream_response_from_provider(
 
             // The toolshim interpreter call below must not count toward elapsed time.
             if let Some(usage) = final_usage.as_mut() {
-                fill_stream_timing(usage, request_started, first_content_at);
+                timer.fill_stats(usage);
                 gen_ai_telemetry::record_provider_usage(&span, usage);
             }
 
@@ -440,19 +464,16 @@ pub(crate) async fn stream_response_from_provider(
                 yield (None, final_usage);
             }
         } else {
-            let mut first_content_at: Option<std::time::Instant> = None;
             let mut active_mergeable_assistant_id: Option<String> = None;
             let mut output_message: Option<Message> = None;
             while let Some(result) = stream.next().await {
                 let (message, mut usage) = result?;
 
-                if first_content_at.is_none()
-                    && message.as_ref().is_some_and(message_has_timing_content)
-                {
-                    first_content_at = Some(std::time::Instant::now());
+                if let Some(message) = message.as_ref() {
+                    timer.observe(message);
                 }
                 if let Some(usage) = usage.as_mut() {
-                    fill_stream_timing(usage, request_started, first_content_at);
+                    timer.fill_stats(usage);
                     gen_ai_telemetry::record_provider_usage(&span, usage);
                 }
                 if capture_message_content {
@@ -486,47 +507,7 @@ pub(crate) async fn stream_response_from_provider(
     }))
 }
 
-/// Check whether a tool should be callable by an app based on MCP Apps visibility metadata.
-///
-/// Per the MCP Apps spec (2026-01-26), if `_meta.ui.visibility` is present and does not
-/// include `"app"`, the tool is model-only and must not be callable by app UIs.
-/// If the field is absent, the tool defaults to visible to both model and app.
-pub fn is_tool_visible_to_app(tool: &Tool) -> bool {
-    let Some(meta) = &tool.meta else {
-        return true;
-    };
-    let Some(ui) = meta.0.get("ui") else {
-        return true;
-    };
-    let Some(visibility) = ui.get("visibility") else {
-        return true;
-    };
-    let Some(arr) = visibility.as_array() else {
-        return false;
-    };
-    arr.iter().any(|v| v.as_str() == Some("app"))
-}
-
-/// Check whether a tool should be visible to the model based on MCP Apps visibility metadata.
-///
-/// Per the MCP Apps spec (2026-01-26), tools may declare `_meta.ui.visibility` as an array
-/// of `"model"` and/or `"app"`. If the field is absent, the tool defaults to visible to both.
-/// If present and does not include `"model"`, the tool is app-only and must not be sent to the LLM.
-pub fn is_tool_visible_to_model(tool: &Tool) -> bool {
-    let Some(meta) = &tool.meta else {
-        return true;
-    };
-    let Some(ui) = meta.0.get("ui") else {
-        return true;
-    };
-    let Some(visibility) = ui.get("visibility") else {
-        return true;
-    };
-    let Some(arr) = visibility.as_array() else {
-        return false;
-    };
-    arr.iter().any(|v| v.as_str() == Some("model"))
-}
+pub use oi_kit_agent::tool_visibility::{is_tool_visible_to_app, is_tool_visible_to_model};
 
 #[cfg(test)]
 mod tests {
@@ -535,12 +516,13 @@ mod tests {
     use crate::conversation::message::{Message, SystemNotificationType};
     use crate::providers::base::Provider;
     use async_trait::async_trait;
-    use goose_providers::conversation::token_usage::{ProviderStats, ProviderUsage, Usage};
-    use goose_providers::model::ModelConfig;
+    use chrono::TimeDelta;
+    use oi_kit_providers::conversation::token_usage::{ProviderStats, ProviderUsage, Usage};
+    use oi_kit_providers::model::ModelConfig;
     use rmcp::model::{Annotations, Role, TextContent};
     use rmcp::object;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[derive(Clone)]
     struct GenAiTracingProvider;
@@ -1176,12 +1158,15 @@ mod tests {
     }
 
     #[test]
-    fn fill_stream_timing_fills_both_fields_when_stats_absent() {
-        let request_started = Instant::now() - Duration::from_millis(100);
-        let first_content_at = Some(request_started + Duration::from_millis(40));
+    fn provider_call_timer_fills_both_fields_when_stats_absent() {
+        let request_started = Utc::now() - TimeDelta::milliseconds(100);
+        let timer = ProviderCallTimer {
+            request_started,
+            first_message_seen_at: Some(request_started + TimeDelta::milliseconds(40)),
+        };
         let mut usage = usage_with_stats(None);
 
-        fill_stream_timing(&mut usage, request_started, first_content_at);
+        timer.fill_stats(&mut usage);
 
         let stats = usage.stats.expect("stats must be created when absent");
         assert_eq!(stats.time_to_first_token_ms, Some(40));
@@ -1194,9 +1179,12 @@ mod tests {
     }
 
     #[test]
-    fn fill_stream_timing_preserves_provider_reported_values() {
-        let request_started = Instant::now() - Duration::from_millis(100);
-        let first_content_at = Some(request_started + Duration::from_millis(25));
+    fn provider_call_timer_preserves_provider_reported_values() {
+        let request_started = Utc::now() - TimeDelta::milliseconds(100);
+        let timer = ProviderCallTimer {
+            request_started,
+            first_message_seen_at: Some(request_started + TimeDelta::milliseconds(25)),
+        };
         let mut usage = usage_with_stats(Some(ProviderStats {
             elapsed_ms: Some(7),
             time_to_first_token_ms: Some(3),
@@ -1204,7 +1192,7 @@ mod tests {
             ..Default::default()
         }));
 
-        fill_stream_timing(&mut usage, request_started, first_content_at);
+        timer.fill_stats(&mut usage);
 
         let stats = usage.stats.expect("stats must survive");
         assert_eq!(
@@ -1225,11 +1213,14 @@ mod tests {
     }
 
     #[test]
-    fn fill_stream_timing_without_first_content_leaves_ttft_unset() {
-        let request_started = Instant::now() - Duration::from_millis(100);
+    fn provider_call_timer_without_first_content_leaves_ttft_unset() {
+        let timer = ProviderCallTimer {
+            request_started: Utc::now() - TimeDelta::milliseconds(100),
+            first_message_seen_at: None,
+        };
         let mut usage = usage_with_stats(None);
 
-        fill_stream_timing(&mut usage, request_started, None);
+        timer.fill_stats(&mut usage);
 
         let stats = usage.stats.expect("stats must be created when absent");
         assert_eq!(
@@ -1237,6 +1228,24 @@ mod tests {
             "no content chunk observed means no TTFT"
         );
         assert!(stats.elapsed_ms.expect("elapsed_ms must be filled") >= 100);
+    }
+
+    #[test]
+    fn provider_call_timer_prefers_parser_first_content_time() {
+        let request_started = Utc::now() - TimeDelta::milliseconds(100);
+        let timer = ProviderCallTimer {
+            request_started,
+            first_message_seen_at: Some(request_started + TimeDelta::milliseconds(90)),
+        };
+        let mut usage = usage_with_stats(Some(ProviderStats {
+            first_token_at: Some(request_started + TimeDelta::milliseconds(15)),
+            ..Default::default()
+        }));
+
+        timer.fill_stats(&mut usage);
+
+        let stats = usage.stats.expect("stats must survive");
+        assert_eq!(stats.time_to_first_token_ms, Some(15));
     }
 
     type TestStreamItem = Result<(Option<Message>, Option<ProviderUsage>), ProviderError>;
@@ -1268,8 +1277,8 @@ mod tests {
             "sequenced"
         }
 
-        fn retry_config(&self) -> goose_providers::retry::RetryConfig {
-            goose_providers::retry::RetryConfig::new(2, 0, 1.0, 0)
+        fn retry_config(&self) -> oi_kit_providers::retry::RetryConfig {
+            oi_kit_providers::retry::RetryConfig::new(2, 0, 1.0, 0)
         }
 
         fn manages_own_context(&self) -> bool {
@@ -1455,7 +1464,13 @@ mod tests {
     }
     #[cfg(feature = "code-mode")]
     #[test]
-    fn code_mode_keeps_first_class_and_resource_tools() {
+    fn code_mode_keeps_first_class_resource_and_final_output_tools() {
+        use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
+        let mut final_output = make_tool_with_meta(None);
+        final_output.name = FINAL_OUTPUT_TOOL_NAME.into();
+        let mut extension_final_output =
+            make_tool_with_meta(Some(serde_json::json!({"goose_extension": "recipe"})));
+        extension_final_output.name = FINAL_OUTPUT_TOOL_NAME.into();
         let mut first_class =
             make_tool_with_meta(Some(serde_json::json!({"goose_extension": "developer"})));
         first_class.name = "shell".into();
@@ -1467,12 +1482,22 @@ mod tests {
         let hidden = make_tool_with_meta(Some(
             serde_json::json!({"goose_extension": "developer", "ui": {"visibility": ["app"]}}),
         ));
-        let filtered = prepare_inference_tools(vec![ordinary, first_class, resource, hidden], true);
+        let filtered = prepare_inference_tools(
+            vec![
+                ordinary,
+                first_class,
+                resource,
+                hidden,
+                final_output,
+                extension_final_output,
+            ],
+            true,
+        );
         let names = filtered
             .iter()
             .map(|tool| tool.name.as_ref())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["resource__view", "shell"]);
+        assert_eq!(names, [FINAL_OUTPUT_TOOL_NAME, "resource__view", "shell"]);
     }
 }
 

@@ -167,10 +167,10 @@ check-acp-artifacts: generate-acp-types generate-acp-docs
 
 # Build the lean ACP binary
 build-lean:
-    cargo build -p goose --bin goose-acp \
+    cargo build -p goose -p oi-kit-provider-types --bin goose-acp \
       --profile lean \
       --no-default-features \
-      --features native-tls,online-model-meta
+      --features native-tls,online-model-meta,zstd/thin
 
 # Budgets are per-platform. ELF carries several MiB that Mach-O does not for the
 # same code: DWARF .eh_frame instead of compact unwind info, and a .rela.dyn
@@ -355,8 +355,8 @@ prepare-release version:
         ui/goose-acp/package.json \
         ui/goose-binary/*/package.json \
         ui/pnpm-lock.yaml \
-        crates/goose-provider-types/src/canonical/data/canonical_models.json \
-        crates/goose-provider-types/src/canonical/data/provider_metadata.json
+        crates/oi-kit-provider-types/src/canonical/data/canonical_models.json \
+        crates/oi-kit-provider-types/src/canonical/data/provider_metadata.json
     @git commit --message "chore(release): release version {{ version }}"
 
 # extract version from Cargo.toml
